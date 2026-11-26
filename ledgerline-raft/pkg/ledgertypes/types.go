@@ -196,9 +196,17 @@ type CreateSettlementRequest struct {
 // SettlementActionRequest marks a settlement processing (submitted to rail) or
 // applies a rail outcome. SettlementID comes from the URL path; DedupID is the
 // action's own idempotency key.
+//
+// RailRef is required on mark-processing: it is the reference the external rail
+// knows this instruction by (an ACH trace number, a card RRN). It is persisted
+// in the ledger BEFORE the rail is called, which is what lets a driver that
+// crashed mid-submission ask the rail "what happened to ref X?" and recover
+// without any local state. Refs are unique across settlements — reusing one
+// would let the bank collapse two instructions into a single payment.
 type SettlementActionRequest struct {
 	DedupID string `json:"dedup_id"`
-	Outcome string `json:"outcome,omitempty"` // "settled" or "failed" (settle-outcome only)
+	RailRef string `json:"rail_ref,omitempty"` // mark-processing only
+	Outcome string `json:"outcome,omitempty"`  // "settled" or "failed" (settle-outcome only)
 	Reason  string `json:"reason,omitempty"`
 }
 
@@ -213,7 +221,17 @@ type Settlement struct {
 	Currency       string           `json:"currency"`
 	Status         SettlementStatus `json:"status"`
 	ExpiresAt      time.Time        `json:"expires_at"`
-	JournalDedupID string           `json:"journal_dedup_id,omitempty"`
+	// RailRef is the external rail's reference, recorded at submission.
+	RailRef string `json:"rail_ref,omitempty"`
+	// SubmittedAt is when the settlement was handed to the rail, on the
+	// replicated log clock (never a replica's wall clock).
+	SubmittedAt    time.Time `json:"submitted_at,omitempty"`
+	JournalDedupID string    `json:"journal_dedup_id,omitempty"`
+}
+
+// SettlementList is the response body of the in-flight settlements read.
+type SettlementList struct {
+	Settlements []Settlement `json:"settlements"`
 }
 
 // TransferStatus is the outcome of an AssertTransfer/AssertJournal call.
@@ -380,6 +398,9 @@ type LedgerEvent struct {
 	SettlementID   string         `json:"settlement_id,omitempty"`
 	SettlementKind SettlementKind `json:"settlement_kind,omitempty"`
 	FundingAccount string         `json:"funding_account,omitempty"`
+	// RailRef is the external rail reference, carried on settlement events so
+	// reconciliation can join the ledger to the bank's own records.
+	RailRef string `json:"rail_ref,omitempty"`
 
 	// Settlements expired during this log entry's application, if any.
 	// Consumers must release these before applying the event body.

@@ -51,6 +51,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/pending-transfers/{id}/post", s.handlePostPending)
 	mux.HandleFunc("POST /v1/pending-transfers/{id}/void", s.handleVoidPending)
 	mux.HandleFunc("POST /v1/settlements", s.handleCreateSettlement)
+	mux.HandleFunc("GET /v1/settlements/in-flight", s.handleInFlightSettlements)
 	mux.HandleFunc("GET /v1/settlements/{id}", s.handleGetSettlement)
 	mux.HandleFunc("POST /v1/settlements/{id}/mark-processing", s.handleMarkSettlementProcessing)
 	mux.HandleFunc("POST /v1/settlements/{id}/settle-outcome", s.handleSettleOutcome)
@@ -360,6 +361,23 @@ func (s *Server) handleMarkSettlementProcessing(w http.ResponseWriter, r *http.R
 	s.handleSettlementAction(w, r, fsm.CmdMarkSettlementProcessing)
 }
 
+// handleInFlightSettlements lists settlements still awaiting a rail outcome.
+// The settlement driver's sweep reads this to rebuild its work queue after a
+// crash, so the ledger — not the driver — decides what is in flight. A local
+// read may be slightly stale; a missed settlement is caught by the next
+// patrol, which is why the sweep is periodic rather than edge-triggered.
+func (s *Server) handleInFlightSettlements(w http.ResponseWriter, r *http.Request) {
+	all := s.cfg.Node.FSM.InFlightSettlements()
+	out := make([]ledgertypes.Settlement, 0, len(all))
+	for _, stl := range all {
+		if a, ok := s.cfg.Node.FSM.Account(stl.AccountID); ok && !s.canReadAccount(r, a) {
+			continue
+		}
+		out = append(out, *stl)
+	}
+	writeJSON(w, http.StatusOK, ledgertypes.SettlementList{Settlements: out})
+}
+
 func (s *Server) handleSettleOutcome(w http.ResponseWriter, r *http.Request) {
 	s.handleSettlementAction(w, r, fsm.CmdSettleOutcome)
 }
@@ -377,6 +395,10 @@ func (s *Server) handleSettlementAction(w http.ResponseWriter, r *http.Request, 
 	}
 	if req.DedupID == "" {
 		writeError(w, http.StatusBadRequest, ledgertypes.ErrInvalidRequest, "dedup_id is required", "")
+		return
+	}
+	if cmdType == fsm.CmdMarkSettlementProcessing && req.RailRef == "" {
+		writeError(w, http.StatusBadRequest, ledgertypes.ErrInvalidRequest, "rail_ref is required", "")
 		return
 	}
 	if cmdType == fsm.CmdSettleOutcome && req.Outcome != "settled" && req.Outcome != "failed" {

@@ -29,9 +29,14 @@ func createSettlement(t *testing.T, f *FSM, index uint64, dedupID string, kind l
 
 func markProcessing(t *testing.T, f *FSM, index uint64, dedupID, settlementID string) *ApplyResult {
 	t.Helper()
+	return markProcessingRef(t, f, index, dedupID, settlementID, "rail-"+settlementID)
+}
+
+func markProcessingRef(t *testing.T, f *FSM, index uint64, dedupID, settlementID, railRef string) *ApplyResult {
+	t.Helper()
 	return mustApply(t, f, index, Command{
 		Type: CmdMarkSettlementProcessing, SettlementID: settlementID,
-		SettlementAction: &ledgertypes.SettlementActionRequest{DedupID: dedupID},
+		SettlementAction: &ledgertypes.SettlementActionRequest{DedupID: dedupID, RailRef: railRef},
 	})
 }
 
@@ -335,5 +340,147 @@ func TestSettlement_DurableAcrossSnapshot(t *testing.T) {
 	u, _ := restored.Account("user")
 	if u.BalanceMinor != 700 {
 		t.Errorf("optimistically-posted balance lost on restore: %+v", u)
+	}
+}
+
+func TestSettlement_MarkProcessingRequiresRailRef(t *testing.T) {
+	f := New("")
+	setupSettlementAccounts(t, f, 1000)
+	sid := createSettlement(t, f, 4, "wr1", ledgertypes.SettlementWithdrawal, 300, 3600).Settlement.SettlementID
+
+	res := mustApply(t, f, 5, Command{
+		Type: CmdMarkSettlementProcessing, SettlementID: sid,
+		SettlementAction: &ledgertypes.SettlementActionRequest{DedupID: "wr1-proc"},
+	})
+	if res.ErrCode != ledgertypes.ErrInvalidRequest {
+		t.Fatalf("mark-processing without a rail_ref must be rejected, got %q", res.ErrCode)
+	}
+	// Nothing moved: the rejection is a no-op, so the withdrawal is still pending.
+	if s, _ := f.Settlement(sid); s.Status != ledgertypes.SettlementPending {
+		t.Errorf("rejected mark-processing changed status to %s", s.Status)
+	}
+}
+
+func TestSettlement_RailRefRecordedWithSubmittedAt(t *testing.T) {
+	f := New("")
+	setupSettlementAccounts(t, f, 1000)
+	sid := createSettlement(t, f, 4, "wr2", ledgertypes.SettlementWithdrawal, 300, 3600).Settlement.SettlementID
+
+	res := markProcessingRef(t, f, 5, "wr2-proc", sid, "ach-trace-77")
+	if res.IsError() {
+		t.Fatalf("mark-processing: %s %s", res.ErrCode, res.ErrMsg)
+	}
+	// SubmittedAt comes from the replicated log clock, not a wall clock, so a
+	// replay on any replica stamps the identical value.
+	if want := testTime(5); !res.Settlement.SubmittedAt.Equal(want) {
+		t.Errorf("submitted_at = %v, want log clock %v", res.Settlement.SubmittedAt, want)
+	}
+	if res.Settlement.RailRef != "ach-trace-77" {
+		t.Errorf("rail_ref = %q", res.Settlement.RailRef)
+	}
+}
+
+func TestSettlement_RailRefMustBeUnique(t *testing.T) {
+	f := New("")
+	setupSettlementAccounts(t, f, 1000)
+	a := createSettlement(t, f, 4, "wr3a", ledgertypes.SettlementWithdrawal, 300, 3600).Settlement.SettlementID
+	b := createSettlement(t, f, 5, "wr3b", ledgertypes.SettlementWithdrawal, 200, 3600).Settlement.SettlementID
+
+	if res := markProcessingRef(t, f, 6, "wr3a-proc", a, "shared-ref"); res.IsError() {
+		t.Fatalf("first mark-processing: %s %s", res.ErrCode, res.ErrMsg)
+	}
+	// Two instructions sharing a reference would be collapsed into one payment
+	// by the bank's own dedup, so the ledger refuses the second one.
+	res := markProcessingRef(t, f, 7, "wr3b-proc", b, "shared-ref")
+	if res.ErrCode != ledgertypes.ErrConflict {
+		t.Fatalf("duplicate rail_ref = %q %q, want conflict", res.ErrCode, res.ErrMsg)
+	}
+	if s, _ := f.Settlement(b); s.Status != ledgertypes.SettlementPending {
+		t.Errorf("rejected settlement must stay pending, got %s", s.Status)
+	}
+	if u, _ := f.Account("user"); u.BalanceMinor != 700 {
+		t.Errorf("rejected mark-processing must not debit: %+v", u)
+	}
+}
+
+func TestSettlement_RailRefRetryIsIdempotentNotConflict(t *testing.T) {
+	f := New("")
+	setupSettlementAccounts(t, f, 1000)
+	sid := createSettlement(t, f, 4, "wr4", ledgertypes.SettlementWithdrawal, 300, 3600).Settlement.SettlementID
+	first := markProcessingRef(t, f, 5, "wr4-proc", sid, "ach-trace-1")
+	if first.Settlement.Status != ledgertypes.SettlementProcessing {
+		t.Fatalf("first mark-processing: %+v err=%s", first.Settlement, first.ErrCode)
+	}
+
+	// A driver retry after a timeout repeats the same command: same DedupID,
+	// same ref. That is a replay, not a ref collision.
+	retry := markProcessingRef(t, f, 6, "wr4-proc", sid, "ach-trace-1")
+	if retry.Settlement.Status != ledgertypes.SettlementProcessing || retry.Settlement.RailRef != "ach-trace-1" {
+		t.Fatalf("retry did not replay the original result: %+v err=%s", retry.Settlement, retry.ErrCode)
+	}
+	if u, _ := f.Account("user"); u.BalanceMinor != 700 {
+		t.Errorf("retry must not debit twice: %+v", u)
+	}
+	// Same DedupID but a DIFFERENT ref is a parameter mismatch, not a retry.
+	if bad := markProcessingRef(t, f, 7, "wr4-proc", sid, "ach-trace-2"); bad.ErrCode != ledgertypes.ErrConflict {
+		t.Errorf("changed rail_ref under one dedup_id = %q, want conflict", bad.ErrCode)
+	}
+}
+
+func TestSettlement_RailRefReservationSurvivesRestore(t *testing.T) {
+	f := New("")
+	setupSettlementAccounts(t, f, 1000)
+	sid := createSettlement(t, f, 4, "wr5", ledgertypes.SettlementWithdrawal, 300, 3600).Settlement.SettlementID
+	markProcessingRef(t, f, 5, "wr5-proc", sid, "ach-trace-9")
+
+	snap, err := f.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	sink := newMemSnapshotSink()
+	if err := snap.Persist(sink); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	restored := New("")
+	if err := restored.Restore(sink.reader()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if s, ok := restored.Settlement(sid); !ok || s.RailRef != "ach-trace-9" || s.SubmittedAt.IsZero() {
+		t.Fatalf("rail_ref/submitted_at lost on restore: %+v ok=%v", s, ok)
+	}
+	// The ref index is rebuilt from the restored entries, so the reservation
+	// still holds and a new instruction cannot steal the reference.
+	other := createSettlement(t, restored, 6, "wr5b", ledgertypes.SettlementWithdrawal, 100, 3600).Settlement.SettlementID
+	if res := markProcessingRef(t, restored, 7, "wr5b-proc", other, "ach-trace-9"); res.ErrCode != ledgertypes.ErrConflict {
+		t.Errorf("restored FSM accepted a duplicate rail_ref: %q", res.ErrCode)
+	}
+}
+
+func TestSettlement_InFlightListExcludesTerminal(t *testing.T) {
+	f := New("")
+	setupSettlementAccounts(t, f, 1000)
+	pending := createSettlement(t, f, 4, "wf1", ledgertypes.SettlementDeposit, 100, 3600).Settlement.SettlementID
+	processing := createSettlement(t, f, 5, "wf2", ledgertypes.SettlementWithdrawal, 200, 3600).Settlement.SettlementID
+	markProcessingRef(t, f, 6, "wf2-proc", processing, "ref-wf2")
+	settled := createSettlement(t, f, 7, "wf3", ledgertypes.SettlementDeposit, 300, 3600).Settlement.SettlementID
+	markProcessingRef(t, f, 8, "wf3-proc", settled, "ref-wf3")
+	settleOutcome(t, f, 9, "wf3-settle", settled, "settled")
+	voided := createSettlement(t, f, 10, "wf4", ledgertypes.SettlementDeposit, 400, 3600).Settlement.SettlementID
+	markProcessingRef(t, f, 11, "wf4-proc", voided, "ref-wf4")
+	settleOutcome(t, f, 12, "wf4-settle", voided, "failed")
+
+	inFlight := f.InFlightSettlements()
+	if len(inFlight) != 2 {
+		t.Fatalf("in-flight = %d, want 2 (pending + processing)", len(inFlight))
+	}
+	// Sorted by ID so the driver's work queue is stable across replicas.
+	if inFlight[0].SettlementID != pending || inFlight[1].SettlementID != processing {
+		t.Errorf("unexpected in-flight set: %s, %s", inFlight[0].SettlementID, inFlight[1].SettlementID)
+	}
+	if inFlight[1].RailRef != "ref-wf2" || inFlight[1].SubmittedAt.IsZero() {
+		t.Errorf("processing entry missing rail metadata: %+v", inFlight[1])
+	}
+	if inFlight[0].RailRef != "" {
+		t.Errorf("pending entry must not carry a rail_ref yet: %q", inFlight[0].RailRef)
 	}
 }

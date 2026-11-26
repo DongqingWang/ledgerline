@@ -28,6 +28,8 @@ func main() {
 	failAmounts := flag.String("fail-amounts", "", "comma-separated amount_minor values the simulated rail rejects")
 	fundingAccount := flag.String("funding-account", "bank-clearing", "unlimited nexus account representing the external bank")
 	timeout := flag.Int64("settlement-timeout", 7*24*3600, "settlement timeout in seconds (covers rail window)")
+	sweepInterval := flag.Duration("sweep-interval", 30*time.Second, "in-flight settlement patrol interval (0 disables)")
+	sweepStaleAfter := flag.Duration("sweep-stale-after", 24*time.Hour, "report a settlement as stale after this long in flight (0 disables)")
 	flag.Parse()
 
 	if strings.TrimSpace(*ledgerNodes) == "" {
@@ -51,8 +53,13 @@ func main() {
 	})
 	orch.Rail = r
 
-	server := &httpapi.Server{Orch: orch}
-	logger.Printf("listening on %s (ledger %v, rail delay %s)", *httpAddr, nodes, *railDelay)
+	sweeper := &settlement.Sweeper{
+		Orch: orch, Interval: *sweepInterval, StaleAfter: *sweepStaleAfter, Logger: logger,
+	}
+	go sweeper.Run(context.Background())
+
+	server := &httpapi.Server{Orch: orch, Sweeper: sweeper}
+	logger.Printf("listening on %s (ledger %v, rail delay %s, sweep %s)", *httpAddr, nodes, *railDelay, *sweepInterval)
 	if err := http.ListenAndServe(*httpAddr, server.NewMux()); err != nil {
 		logger.Fatalf("server exited: %v", err)
 	}

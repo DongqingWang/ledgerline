@@ -103,8 +103,11 @@ type CreateSettlementRequest struct {
 }
 
 // SettlementActionRequest mirrors mark-processing / settle-outcome bodies.
+// RailRef is required on mark-processing: the engine persists it before the
+// driver calls the rail, so a crash mid-submission is still recoverable.
 type SettlementActionRequest struct {
 	DedupID string `json:"dedup_id"`
+	RailRef string `json:"rail_ref,omitempty"`
 	Outcome string `json:"outcome,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 }
@@ -119,6 +122,9 @@ type Settlement struct {
 	AmountMinor    int64          `json:"amount_minor"`
 	Currency       string         `json:"currency"`
 	Status         string         `json:"status"`
+	ExpiresAt      time.Time      `json:"expires_at,omitempty"`
+	RailRef        string         `json:"rail_ref,omitempty"`
+	SubmittedAt    time.Time      `json:"submitted_at,omitempty"`
 	JournalDedupID string         `json:"journal_dedup_id,omitempty"`
 }
 
@@ -347,4 +353,17 @@ func (c *Client) GetSettlement(ctx context.Context, id string) (*Settlement, err
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ListInFlightSettlements returns every settlement still awaiting a rail
+// outcome (pending or processing). The sweep uses it to rebuild the driver's
+// work queue from the ledger after a crash.
+func (c *Client) ListInFlightSettlements(ctx context.Context) ([]Settlement, error) {
+	var out struct {
+		Settlements []Settlement `json:"settlements"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/v1/settlements/in-flight", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Settlements, nil
 }

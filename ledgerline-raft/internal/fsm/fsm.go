@@ -125,7 +125,11 @@ type FSM struct {
 	accounts    map[string]*account
 	pendings    map[string]*pending
 	settlements map[string]*settlementEntry
-	dedup       map[string]dedupEntry
+	// railRefs indexes external rail reference -> settlement ID, enforcing that
+	// no two instructions share a reference. Derived state: it is rebuilt from
+	// settlements on Restore rather than snapshotted separately.
+	railRefs map[string]string
+	dedup    map[string]dedupEntry
 	// now is the replicated logical clock: the timestamp of the most recent
 	// log entry that carried one. Hold expiry is evaluated against it, never
 	// against a replica's wall clock.
@@ -142,6 +146,7 @@ func New(eventLogPath string) *FSM {
 		accounts:    make(map[string]*account),
 		pendings:    make(map[string]*pending),
 		settlements: make(map[string]*settlementEntry),
+		railRefs:    make(map[string]string),
 		dedup:       make(map[string]dedupEntry),
 		events:      NewEventBus(eventLogPath),
 	}
@@ -395,8 +400,9 @@ func fingerprint(cmd Command) string {
 		payload = struct {
 			Action       CommandType `json:"action"`
 			SettlementID string      `json:"settlement_id"`
+			RailRef      string      `json:"rail_ref,omitempty"`
 			Outcome      string      `json:"outcome,omitempty"`
-		}{cmd.Type, cmd.SettlementID, cmd.SettlementAction.Outcome}
+		}{cmd.Type, cmd.SettlementID, cmd.SettlementAction.RailRef, cmd.SettlementAction.Outcome}
 	default:
 		payload = cmd.CreateAccount
 	}
@@ -885,6 +891,12 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	f.settlements = state.Settlements
 	if f.settlements == nil {
 		f.settlements = make(map[string]*settlementEntry)
+	}
+	f.railRefs = make(map[string]string, len(f.settlements))
+	for id, s := range f.settlements {
+		if s.RailRef != "" {
+			f.railRefs[s.RailRef] = id
+		}
 	}
 	f.dedup = state.Dedup
 	if f.dedup == nil {

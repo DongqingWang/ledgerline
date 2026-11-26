@@ -3,7 +3,9 @@ package settlement
 import (
 	"context"
 	"net/http"
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/ledgerline/ledgerline-settlement/internal/engineclient"
 )
@@ -15,6 +17,8 @@ type stubEngine struct {
 	accounts    map[string]*engineclient.Account
 	settlements map[string]*engineclient.Settlement
 	byDedup     map[string]*engineclient.Settlement
+	railRefs    map[string]string
+	actions     map[string]bool
 	seq         int
 }
 
@@ -23,6 +27,8 @@ func newStubEngine() *stubEngine {
 		accounts:    make(map[string]*engineclient.Account),
 		settlements: make(map[string]*engineclient.Settlement),
 		byDedup:     make(map[string]*engineclient.Settlement),
+		railRefs:    make(map[string]string),
+		actions:     make(map[string]bool),
 	}
 }
 
@@ -68,6 +74,16 @@ func (s *stubEngine) CreateSettlement(ctx context.Context, req engineclient.Crea
 func (s *stubEngine) MarkSettlementProcessing(ctx context.Context, id string, req engineclient.SettlementActionRequest) (*engineclient.Settlement, error) {
 	s.calls = append(s.calls, "MarkProcessing:"+id)
 	stl := s.settlements[id]
+	if stl.Status == "processing" {
+		// Idempotent replay of the same action.
+		return stl, nil
+	}
+	if req.RailRef == "" {
+		return nil, &engineclient.Error{StatusCode: 400, Code: "invalid_request", Message: "rail_ref is required"}
+	}
+	if owner, ok := s.railRefs[req.RailRef]; ok && owner != id {
+		return nil, &engineclient.Error{StatusCode: 409, Code: "conflict", Message: "rail_ref already used by " + owner}
+	}
 	if stl.Kind == engineclient.SettlementWithdrawal {
 		u, f := s.accounts[stl.AccountID], s.accounts[stl.FundingAccount]
 		u.BalanceMinor -= stl.AmountMinor
@@ -76,12 +92,22 @@ func (s *stubEngine) MarkSettlementProcessing(ctx context.Context, id string, re
 		stl.JournalDedupID = stl.DedupID + "-posted"
 	}
 	stl.Status = "processing"
+	stl.RailRef = req.RailRef
+	stl.SubmittedAt = time.Now().UTC()
+	s.railRefs[req.RailRef] = id
 	return stl, nil
 }
 
 func (s *stubEngine) SettleOutcome(ctx context.Context, id string, req engineclient.SettlementActionRequest) (*engineclient.Settlement, error) {
 	s.calls = append(s.calls, "SettleOutcome:"+id+":"+req.Outcome)
 	stl := s.settlements[id]
+	// The engine dedups on the action's DedupID, so a repeated outcome — the
+	// normal result of a sweep racing a late callback — replays instead of
+	// moving balances twice.
+	if s.actions[req.DedupID] {
+		return stl, nil
+	}
+	s.actions[req.DedupID] = true
 	u, f := s.accounts[stl.AccountID], s.accounts[stl.FundingAccount]
 	if stl.Kind == engineclient.SettlementWithdrawal {
 		// already posted at processing; settled=no-op, failed=reverse
@@ -114,6 +140,21 @@ func (s *stubEngine) GetSettlement(ctx context.Context, id string) (*engineclien
 	return nil, &engineclient.Error{StatusCode: 404, Code: "settlement_not_found"}
 }
 
+func (s *stubEngine) ListInFlightSettlements(ctx context.Context) ([]engineclient.Settlement, error) {
+	ids := make([]string, 0, len(s.settlements))
+	for id, stl := range s.settlements {
+		if stl.Status == "pending" || stl.Status == "processing" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	out := make([]engineclient.Settlement, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, *s.settlements[id])
+	}
+	return out, nil
+}
+
 func (s *stubEngine) Reverse(ctx context.Context, req engineclient.ReverseRequest) (*engineclient.TransferResult, error) {
 	s.calls = append(s.calls, "Reverse:"+req.OriginalDedupID)
 	return &engineclient.TransferResult{Status: "applied"}, nil
@@ -128,13 +169,66 @@ func (s *stubEngine) hasCall(prefix string) bool {
 	return false
 }
 
-type stubRail struct{ submitted []string }
+// stubRail is an in-memory rail keyed by reference. It never delivers outcomes
+// on its own: tests decide when the rail "decides" and whether the driver ever
+// hears about it, which is how the lost-callback path is reproduced.
+type stubRail struct {
+	submitted []string
+	state     map[string]string
+	outcome   map[string]string
+	reason    map[string]string
+}
 
-func (r *stubRail) Submit(id string, amount int64) { r.submitted = append(r.submitted, id) }
+func newStubRail() *stubRail {
+	return &stubRail{
+		state:   make(map[string]string),
+		outcome: make(map[string]string),
+		reason:  make(map[string]string),
+	}
+}
+
+func (r *stubRail) Submit(ref, id string, amount int64) {
+	r.submitted = append(r.submitted, ref)
+	if _, seen := r.state[ref]; seen {
+		return // the bank dedups on the reference
+	}
+	r.state[ref] = RailInFlight
+}
+
+func (r *stubRail) Query(ref string) (string, string, string) {
+	st, ok := r.state[ref]
+	if !ok {
+		return RailUnknown, "", ""
+	}
+	return st, r.outcome[ref], r.reason[ref]
+}
+
+// decide records an outcome WITHOUT notifying the driver, simulating a callback
+// lost to a restart.
+func (r *stubRail) decide(ref, outcome, reason string) {
+	r.state[ref] = RailDecided
+	r.outcome[ref] = outcome
+	r.reason[ref] = reason
+}
+
+// forget simulates a Submit that never reached the rail.
+func (r *stubRail) forget(ref string) {
+	delete(r.state, ref)
+}
+
+func (r *stubRail) submitCount(ref string) int {
+	n := 0
+	for _, s := range r.submitted {
+		if s == ref {
+			n++
+		}
+	}
+	return n
+}
 
 func newTestOrch() (*Orchestrator, *stubEngine, *stubRail) {
 	eng := newStubEngine()
-	r := &stubRail{}
+	r := newStubRail()
 	o := NewOrchestrator(eng, r)
 	return o, eng, r
 }

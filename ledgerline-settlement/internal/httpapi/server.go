@@ -15,7 +15,8 @@ import (
 
 // Server wires the orchestrator to HTTP handlers.
 type Server struct {
-	Orch *settlement.Orchestrator
+	Orch    *settlement.Orchestrator
+	Sweeper *settlement.Sweeper
 }
 
 // NewMux builds the routing.
@@ -26,6 +27,7 @@ func (s *Server) NewMux() http.Handler {
 	mux.HandleFunc("POST /v1/withdrawals", s.handleCreate(engineclient.SettlementWithdrawal))
 	mux.HandleFunc("GET /v1/settlements/{id}", s.handleGet)
 	mux.HandleFunc("POST /v1/settlements/{id}/return", s.handleReturn)
+	mux.HandleFunc("POST /v1/admin/sweep", s.handleSweep)
 	return mux
 }
 
@@ -89,6 +91,17 @@ func (s *Server) handleReturn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, stl)
+}
+
+// handleSweep runs one patrol on demand and returns what it recovered. The
+// background sweeper does this on a ticker; the endpoint lets an operator force
+// a pass and see the drift it found.
+func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
+	if s.Sweeper == nil {
+		writeError(w, http.StatusServiceUnavailable, "sweep is not configured")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Sweeper.SweepOnce(r.Context()))
 }
 
 func writeErr(w http.ResponseWriter, err error) {

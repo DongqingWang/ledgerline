@@ -24,13 +24,31 @@ type Engine interface {
 	MarkSettlementProcessing(ctx context.Context, id string, req engineclient.SettlementActionRequest) (*engineclient.Settlement, error)
 	SettleOutcome(ctx context.Context, id string, req engineclient.SettlementActionRequest) (*engineclient.Settlement, error)
 	GetSettlement(ctx context.Context, id string) (*engineclient.Settlement, error)
+	ListInFlightSettlements(ctx context.Context) ([]engineclient.Settlement, error)
 	Reverse(ctx context.Context, req engineclient.ReverseRequest) (*engineclient.TransferResult, error)
 }
 
-// Rail submits a settlement to the (simulated) bank rail for async processing.
+// Rail states as reported by Query.
+const (
+	RailUnknown  = "unknown"
+	RailInFlight = "in_flight"
+	RailDecided  = "decided"
+)
+
+// Rail submits a settlement to the (simulated) bank rail for async processing
+// and answers status queries by rail reference. Query is what lets the sweep
+// recover an outcome whose callback was lost: the ledger holds the reference,
+// the rail holds the truth, and neither needs the driver to remember anything.
 type Rail interface {
-	Submit(id string, amount int64)
+	Submit(railRef, id string, amount int64)
+	Query(railRef string) (state, outcome, reason string)
 }
+
+// RailRefFor derives a settlement's rail reference. It MUST be a pure function
+// of the settlement ID: a sweeper re-driving after a crash has to produce the
+// reference the original driver would have used, or the rail sees two distinct
+// instructions and the customer is paid twice.
+func RailRefFor(settlementID string) string { return "rail-" + settlementID }
 
 // Orchestrator drives the deposit/withdrawal loops by advancing FSM settlement
 // state. It never rolls back committed history: failures void the reservation,
@@ -97,18 +115,30 @@ func (o *Orchestrator) create(ctx context.Context, kind engineclient.SettlementK
 	if stl.Status != "pending" {
 		return stl, nil
 	}
-	stl, err = o.Engine.MarkSettlementProcessing(ctx, stl.SettlementID, engineclient.SettlementActionRequest{
-		DedupID: dedupID + "-proc",
+	return o.drivePending(ctx, stl)
+}
+
+// drivePending advances an already-created settlement: record the rail
+// reference in the ledger, THEN call the rail. That order is the invariant —
+// a reference that is not durable before submission cannot be used to recover
+// the submission. Both steps are idempotent (engine DedupID, rail dedups on
+// the reference), so the create path and the sweep may race safely.
+func (o *Orchestrator) drivePending(ctx context.Context, stl *engineclient.Settlement) (*engineclient.Settlement, error) {
+	ref := RailRefFor(stl.SettlementID)
+	out, err := o.Engine.MarkSettlementProcessing(ctx, stl.SettlementID, engineclient.SettlementActionRequest{
+		DedupID: stl.DedupID + "-proc",
+		RailRef: ref,
 	})
 	if err != nil {
 		return nil, err
 	}
-	o.Rail.Submit(stl.SettlementID, amount)
-	o.logf("%s %s submitted to rail (durable in ledger)", kind, stl.SettlementID)
-	return stl, nil
+	o.Rail.Submit(ref, out.SettlementID, out.AmountMinor)
+	o.logf("%s %s submitted to rail (ref %s, durable in ledger)", out.Kind, out.SettlementID, ref)
+	return out, nil
 }
 
-// CreateWithdrawal reserves funds in the FSM and submits to the rail.
+// CreateWithdrawal posts the debit optimistically at submission and sends it to
+// the rail; a rail failure or return reverses the posted entry.
 func (o *Orchestrator) CreateWithdrawal(ctx context.Context, dedupID, accountID string, amount int64, currency string) (*engineclient.Settlement, error) {
 	return o.create(ctx, engineclient.SettlementWithdrawal, dedupID, accountID, amount, currency)
 }

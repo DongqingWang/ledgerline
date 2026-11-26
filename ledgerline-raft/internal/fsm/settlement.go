@@ -34,7 +34,15 @@ type settlementEntry struct {
 	Currency       string                       `json:"currency"`
 	Status         ledgertypes.SettlementStatus `json:"status"`
 	ExpiresAt      time.Time                    `json:"expires_at"`
-	JournalDedupID string                       `json:"journal_dedup_id,omitempty"`
+	// RailRef is the external rail's reference for this instruction, recorded
+	// at mark-processing (i.e. BEFORE the rail is called) so a crashed driver
+	// can query the rail by ref without holding any local state.
+	RailRef string `json:"rail_ref,omitempty"`
+	// SubmittedAt is stamped from the replicated log clock at mark-processing.
+	// Using f.now rather than a caller-supplied or wall-clock time keeps every
+	// replica's copy identical after a replay.
+	SubmittedAt    time.Time `json:"submitted_at,omitempty"`
+	JournalDedupID string    `json:"journal_dedup_id,omitempty"`
 }
 
 func settlementToWire(s *settlementEntry) *ledgertypes.Settlement {
@@ -48,6 +56,8 @@ func settlementToWire(s *settlementEntry) *ledgertypes.Settlement {
 		Currency:       s.Currency,
 		Status:         s.Status,
 		ExpiresAt:      s.ExpiresAt,
+		RailRef:        s.RailRef,
+		SubmittedAt:    s.SubmittedAt,
 		JournalDedupID: s.JournalDedupID,
 	}
 }
@@ -63,6 +73,28 @@ func (f *FSM) Settlement(id string) (*ledgertypes.Settlement, bool) {
 	return settlementToWire(s), true
 }
 
+// InFlightSettlements returns every settlement still awaiting a rail outcome
+// (pending or processing), sorted by ID so the result is stable across calls
+// and replicas. This is the work queue the settlement driver's sweep rebuilds
+// after a crash — the driver is stateless, so the ledger has to be able to
+// answer "what is still in flight?" on its own.
+func (f *FSM) InFlightSettlements() []*ledgertypes.Settlement {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	ids := make([]string, 0, len(f.settlements))
+	for id, s := range f.settlements {
+		if s.Status == ledgertypes.SettlementPending || s.Status == ledgertypes.SettlementProcessing {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	out := make([]*ledgertypes.Settlement, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, settlementToWire(f.settlements[id]))
+	}
+	return out
+}
+
 func settlementEvent(kind ledgertypes.EventKind, s *settlementEntry, dedupID string) *ledgertypes.LedgerEvent {
 	return &ledgertypes.LedgerEvent{
 		Kind:           kind,
@@ -73,6 +105,7 @@ func settlementEvent(kind ledgertypes.EventKind, s *settlementEntry, dedupID str
 		FundingAccount: s.FundingAccount,
 		AmountMinor:    s.Amount,
 		Currency:       s.Currency,
+		RailRef:        s.RailRef,
 	}
 }
 
@@ -140,6 +173,16 @@ func (f *FSM) applyMarkSettlementProcessingLocked(index uint64, cmd Command) (*A
 	if s.Status != ledgertypes.SettlementPending {
 		return invalidRequest(fmt.Sprintf("settlement %q is %s, want pending", s.ID, s.Status)), nil
 	}
+	// The rail reference must be durable in the ledger BEFORE the driver calls
+	// the rail. Without it a crash between mark-processing and Submit leaves an
+	// in-flight instruction nobody can ask the bank about.
+	if req.RailRef == "" {
+		return invalidRequest("rail_ref is required to mark a settlement processing"), nil
+	}
+	if owner, ok := f.railRefs[req.RailRef]; ok && owner != s.ID {
+		return &ApplyResult{ErrCode: ledgertypes.ErrConflict,
+			ErrMsg: fmt.Sprintf("rail_ref %q is already used by settlement %q", req.RailRef, owner)}, nil
+	}
 	if s.Kind == ledgertypes.SettlementWithdrawal {
 		// Optimistic post at submission: debit the user now, so the funds are
 		// gone from available balance throughout settlement (no expirable
@@ -157,6 +200,9 @@ func (f *FSM) applyMarkSettlementProcessingLocked(index uint64, cmd Command) (*A
 		}
 	}
 	s.Status = ledgertypes.SettlementProcessing
+	s.RailRef = req.RailRef
+	s.SubmittedAt = f.now
+	f.railRefs[s.RailRef] = s.ID
 	f.dedup[req.DedupID] = dedupEntry{Settlement: s, Fingerprint: fp}
 	return &ApplyResult{Settlement: settlementToWire(s)}, settlementEvent(ledgertypes.EventSettlementProcessing, s, req.DedupID)
 }
@@ -247,6 +293,10 @@ func postedSettlementLegs(s *settlementEntry) []ledgertypes.JournalLine {
 // passed on the replicated clock. Runs at the start of every Apply (before
 // dispatch), deterministic, no wall clock. Released settlements ride on the
 // current entry's event (ExpiredSettlements) to preserve one-event-per-entry.
+//
+// Expiry never frees a RailRef: the rail may still be holding the instruction,
+// so the reference must stay reserved forever or a later instruction could be
+// collapsed into it by the bank's own dedup.
 func (f *FSM) expireSettlementsLocked(now time.Time) []ledgertypes.ExpiredSettlement {
 	if now.IsZero() || len(f.settlements) == 0 {
 		return nil
