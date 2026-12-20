@@ -24,14 +24,33 @@ func CapturesFromEvent(ev stream.Event, payableAccount string) []Capture {
 			Currency:   ln.Currency,
 			NetMinor:   net,
 			Ref:        ev.DedupID,
+			Cycle:      ev.Cycle,
+			SourceID:   ev.Source,
 		})
 	}
 	return out
 }
 
-// HandleEvent feeds any captures in the event into the service (idempotent).
+// SealFromEvent turns a cycle_sealed control event into a Seal, reporting
+// whether the event was a seal. Pure so the authority mapping is unit-testable.
+func SealFromEvent(ev stream.Event) (Seal, bool) {
+	if ev.Kind != "cycle_sealed" {
+		return Seal{}, false
+	}
+	kind := SealProvisional
+	if ev.Authority {
+		kind = SealAuthoritative
+	}
+	return Seal{SourceID: ev.Source, Currency: ev.Currency, Cycle: ev.Cycle, Kind: kind}, true
+}
+
+// HandleEvent feeds captures and cycle seals from the event stream into the
+// service (both idempotent, so replay is safe).
 func (s *Service) HandleEvent(ev stream.Event) {
 	for _, c := range CapturesFromEvent(ev, s.PayableAccount) {
 		s.Ingest(c)
+	}
+	if seal, ok := SealFromEvent(ev); ok {
+		s.IngestSeal(seal)
 	}
 }

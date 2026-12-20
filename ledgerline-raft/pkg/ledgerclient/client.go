@@ -180,6 +180,15 @@ func (c *Client) SettleOutcome(ctx context.Context, settlementID string, req led
 	return &out, nil
 }
 
+// SealCycle records a settlement-cycle completeness assertion on the ledger and
+// emits EventCycleSealed, which downstream clearing consumes to close that cycle.
+// Idempotent by req.DedupID; a stale (non-monotonic) authoritative seal is
+// rejected as a conflict.
+func (c *Client) SealCycle(ctx context.Context, req ledgertypes.SealCycleRequest) error {
+	var out map[string]any
+	return c.writeRequest(ctx, "POST", "/v1/seal-cycle", req, &out)
+}
+
 // GetSettlement reads a settlement entry from the first reachable node.
 func (c *Client) GetSettlement(ctx context.Context, settlementID string) (*ledgertypes.Settlement, error) {
 	var out ledgertypes.Settlement

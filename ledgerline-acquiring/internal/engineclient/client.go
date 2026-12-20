@@ -40,8 +40,10 @@ type JournalLine struct {
 
 // JournalRequest mirrors POST /v1/journals.
 type JournalRequest struct {
-	DedupID string        `json:"dedup_id"`
-	Lines   []JournalLine `json:"lines"`
+	DedupID         string        `json:"dedup_id"`
+	Lines           []JournalLine `json:"lines"`
+	SettlementCycle int64         `json:"settlement_cycle,omitempty"`
+	Source          string        `json:"source,omitempty"`
 }
 
 // TransferResult mirrors the journal response.

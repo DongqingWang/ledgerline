@@ -32,7 +32,15 @@ type Service struct {
 	PayableAccount    string // merchant-payable (liability)
 	FeeAccount        string // acquiring-fee-revenue (revenue)
 	JournalRetries    int
-	Logger            *log.Logger
+	// SettlementCycle is the settlement period this acquiring instance stamps
+	// on the journals it records, so downstream clearing buckets captures by
+	// the cycle they belong to (not by arrival). In production this is derived
+	// from the scheme's settlement date / batch; here it is set explicitly.
+	SettlementCycle int64
+	// SourceID names this acquiring instance/shard, stamped on journals so
+	// clearing's watermark can take the min over contributing sources.
+	SourceID string
+	Logger   *log.Logger
 }
 
 // NewService builds a service with sane defaults.
@@ -153,7 +161,7 @@ func (s *Service) recordJournal(ctx context.Context, journalDedup string, pi *Pa
 			AccountID: s.FeeAccount, Direction: "credit", AmountMinor: pi.FeeMinor, GLAccount: "4000",
 		})
 	}
-	req := engineclient.JournalRequest{DedupID: journalDedup, Lines: lines}
+	req := engineclient.JournalRequest{DedupID: journalDedup, Lines: lines, SettlementCycle: s.SettlementCycle, Source: s.SourceID}
 
 	var lastErr error
 	for attempt := 0; attempt < s.JournalRetries; attempt++ {

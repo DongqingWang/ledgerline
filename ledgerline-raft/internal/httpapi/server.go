@@ -55,6 +55,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/settlements/{id}", s.handleGetSettlement)
 	mux.HandleFunc("POST /v1/settlements/{id}/mark-processing", s.handleMarkSettlementProcessing)
 	mux.HandleFunc("POST /v1/settlements/{id}/settle-outcome", s.handleSettleOutcome)
+	mux.HandleFunc("POST /v1/seal-cycle", s.handleSealCycle)
 	mux.HandleFunc("GET /v1/leader", s.handleGetLeader)
 	mux.HandleFunc("GET /v1/events/stream", s.handleEventStream)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -342,6 +343,37 @@ func (s *Server) handleCreateSettlement(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusCreated, result.Settlement)
+}
+
+// handleSealCycle records a settlement-cycle completeness assertion and emits
+// EventCycleSealed onto the stream, which downstream clearing consumes to close
+// that cycle. This is a control-plane write: no balance moves. Idempotent by
+// dedup_id; a stale (non-monotonic) authoritative seal is rejected as a conflict.
+func (s *Server) handleSealCycle(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Node.Raft.State() != raft.Leader {
+		writeError(w, http.StatusConflict, ledgertypes.ErrNotLeader, "this node is not the raft leader", s.leaderHint())
+		return
+	}
+	var req ledgertypes.SealCycleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, ledgertypes.ErrInvalidRequest, err.Error(), "")
+		return
+	}
+	if req.DedupID == "" || req.SourceID == "" || req.Currency == "" {
+		writeError(w, http.StatusBadRequest, ledgertypes.ErrInvalidRequest, "dedup_id, source_id and currency are required", "")
+		return
+	}
+	cmd := fsm.Command{Type: fsm.CmdSealCycle, SealCycle: &req}
+	result, err := s.apply(cmd)
+	if err != nil {
+		s.writeApplyError(w, err)
+		return
+	}
+	if result.IsError() {
+		writeError(w, statusForErrCode(result.ErrCode), result.ErrCode, result.ErrMsg, "")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"state": "sealed", "source_id": req.SourceID, "currency": req.Currency, "cycle": req.Cycle})
 }
 
 func (s *Server) handleGetSettlement(w http.ResponseWriter, r *http.Request) {

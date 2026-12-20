@@ -32,6 +32,14 @@ type Event struct {
 	AmountMinor int64  `json:"amount_minor,omitempty"`
 	Currency    string `json:"currency,omitempty"`
 	Lines       []Line `json:"lines,omitempty"`
+	// Settlement-cycle attribution and source, carried on both journal_applied
+	// (so captures bucket by cycle and the watermark can min over sources) and
+	// cycle_sealed control events. Tags match the ledger's LedgerEvent JSON.
+	// Zero/empty where absent so older producers default to cycle 0 / the
+	// service default source.
+	Cycle     int64  `json:"cycle,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Authority bool   `json:"seal_authority,omitempty"`
 }
 
 // Streamer tails the event stream and feeds each event to Handler.

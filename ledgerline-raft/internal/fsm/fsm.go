@@ -36,6 +36,8 @@ const (
 	CmdCreateSettlement         CommandType = "create_settlement"
 	CmdMarkSettlementProcessing CommandType = "mark_settlement_processing"
 	CmdSettleOutcome            CommandType = "settle_outcome"
+
+	CmdSealCycle CommandType = "seal_cycle"
 )
 
 // Command is the single envelope type serialized into every raft log entry.
@@ -62,6 +64,8 @@ type Command struct {
 	CreateSettlement *ledgertypes.CreateSettlementRequest `json:"create_settlement,omitempty"`
 	SettlementAction *ledgertypes.SettlementActionRequest `json:"settlement_action,omitempty"`
 	SettlementID     string                               `json:"settlement_id,omitempty"`
+
+	SealCycle *ledgertypes.SealCycleRequest `json:"seal_cycle,omitempty"`
 }
 
 // Encode serializes a Command for raft.Raft.Apply.
@@ -130,6 +134,11 @@ type FSM struct {
 	// settlements on Restore rather than snapshotted separately.
 	railRefs map[string]string
 	dedup    map[string]dedupEntry
+	// sealFrontier tracks, per (source, currency), the highest settlement cycle
+	// an authoritative seal has certified complete. It enforces monotonicity:
+	// a seal for a stale cycle is rejected, so a downstream clearing consumer
+	// can never see the watermark regress and reopen a closed batch.
+	sealFrontier map[string]map[string]int64
 	// now is the replicated logical clock: the timestamp of the most recent
 	// log entry that carried one. Hold expiry is evaluated against it, never
 	// against a replica's wall clock.
@@ -143,12 +152,13 @@ type FSM struct {
 // which is what unit tests use.
 func New(eventLogPath string) *FSM {
 	return &FSM{
-		accounts:    make(map[string]*account),
-		pendings:    make(map[string]*pending),
-		settlements: make(map[string]*settlementEntry),
-		railRefs:    make(map[string]string),
-		dedup:       make(map[string]dedupEntry),
-		events:      NewEventBus(eventLogPath),
+		accounts:     make(map[string]*account),
+		pendings:     make(map[string]*pending),
+		settlements:  make(map[string]*settlementEntry),
+		railRefs:     make(map[string]string),
+		dedup:        make(map[string]dedupEntry),
+		sealFrontier: make(map[string]map[string]int64),
+		events:       NewEventBus(eventLogPath),
 	}
 }
 
@@ -290,6 +300,8 @@ func cmdDedupID(cmd Command) string {
 		return cmd.CreateSettlement.DedupID
 	case cmd.SettlementAction != nil:
 		return cmd.SettlementAction.DedupID
+	case cmd.SealCycle != nil:
+		return cmd.SealCycle.DedupID
 	}
 	return ""
 }
@@ -358,6 +370,11 @@ func (f *FSM) dispatchLocked(index uint64, cmd Command) (*ApplyResult, *ledgerty
 			return invalidRequest("missing settlement_action payload"), nil
 		}
 		return f.applySettleOutcomeLocked(index, cmd)
+	case CmdSealCycle:
+		if cmd.SealCycle == nil {
+			return invalidRequest("missing seal_cycle payload"), nil
+		}
+		return f.applySealCycleLocked(index, cmd)
 	default:
 		return invalidRequest(fmt.Sprintf("unknown command type %q", cmd.Type)), nil
 	}
@@ -403,6 +420,10 @@ func fingerprint(cmd Command) string {
 			RailRef      string      `json:"rail_ref,omitempty"`
 			Outcome      string      `json:"outcome,omitempty"`
 		}{cmd.Type, cmd.SettlementID, cmd.SettlementAction.RailRef, cmd.SettlementAction.Outcome}
+	case CmdSealCycle:
+		r := *cmd.SealCycle
+		r.DedupID = ""
+		payload = r
 	default:
 		payload = cmd.CreateAccount
 	}
@@ -524,7 +545,7 @@ func (f *FSM) applyAssertJournalLocked(index uint64, cmd Command) (*ApplyResult,
 	if res := f.checkDedupLocked(req.DedupID, fp); res != nil {
 		return res, nil
 	}
-	return f.applyJournalLocked(index, req.DedupID, req.Lines, fp, "")
+	return f.applyJournalLocked(index, req.DedupID, req.Lines, fp, "", req.SettlementCycle, req.Source)
 }
 
 // validateJournalLocked checks the multi-leg invariants WITHOUT mutating:
@@ -594,7 +615,7 @@ func (f *FSM) validateJournalLocked(lines []ledgertypes.JournalLine) (map[string
 // applyJournalLocked validates and applies a journal atomically: either all
 // legs commit in this single log entry or none do. Shared by AssertJournal
 // and Reverse.
-func (f *FSM) applyJournalLocked(index uint64, dedupID string, lines []ledgertypes.JournalLine, fp, reversalOf string) (*ApplyResult, *ledgertypes.LedgerEvent) {
+func (f *FSM) applyJournalLocked(index uint64, dedupID string, lines []ledgertypes.JournalLine, fp, reversalOf string, cycle int64, source string) (*ApplyResult, *ledgertypes.LedgerEvent) {
 	net, res := f.validateJournalLocked(lines)
 	if res != nil {
 		return res, nil
@@ -625,6 +646,8 @@ func (f *FSM) applyJournalLocked(index uint64, dedupID string, lines []ledgertyp
 		JournalID:  journalID,
 		Lines:      evLines,
 		ReversalOf: reversalOf,
+		Cycle:      cycle,
+		Source:     source,
 	}
 	return &ApplyResult{Transfer: &result}, ev
 }
@@ -656,7 +679,7 @@ func (f *FSM) applyReverseLocked(index uint64, cmd Command) (*ApplyResult, *ledg
 	// reversal_of carries the original entry's DedupID: the stable business
 	// key callers know and the only entry identifier in the durable
 	// projection (journal_entries.transfer_dedup_id).
-	res, ev := f.applyJournalLocked(index, req.DedupID, flipped, fp, req.OriginalDedupID)
+	res, ev := f.applyJournalLocked(index, req.DedupID, flipped, fp, req.OriginalDedupID, 0, "")
 	if res.IsError() {
 		return res, nil
 	}
@@ -822,11 +845,12 @@ func (f *FSM) expirePendingsLocked(now time.Time) []ledgertypes.ExpiredPending {
 // --- Snapshot / Restore: periodic log compaction ---
 
 type snapshotState struct {
-	Accounts    map[string]*account         `json:"accounts"`
-	Pendings    map[string]*pending         `json:"pendings"`
-	Settlements map[string]*settlementEntry `json:"settlements"`
-	Dedup       map[string]dedupEntry       `json:"dedup"`
-	Now         time.Time                   `json:"now"`
+	Accounts     map[string]*account         `json:"accounts"`
+	Pendings     map[string]*pending         `json:"pendings"`
+	Settlements  map[string]*settlementEntry `json:"settlements"`
+	Dedup        map[string]dedupEntry       `json:"dedup"`
+	SealFrontier map[string]map[string]int64 `json:"seal_frontier"`
+	Now          time.Time                   `json:"now"`
 }
 
 func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
@@ -834,11 +858,12 @@ func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
 	defer f.mu.RUnlock()
 
 	state := snapshotState{
-		Accounts:    make(map[string]*account, len(f.accounts)),
-		Pendings:    make(map[string]*pending, len(f.pendings)),
-		Settlements: make(map[string]*settlementEntry, len(f.settlements)),
-		Dedup:       make(map[string]dedupEntry, len(f.dedup)),
-		Now:         f.now,
+		Accounts:     make(map[string]*account, len(f.accounts)),
+		Pendings:     make(map[string]*pending, len(f.pendings)),
+		Settlements:  make(map[string]*settlementEntry, len(f.settlements)),
+		Dedup:        make(map[string]dedupEntry, len(f.dedup)),
+		SealFrontier: make(map[string]map[string]int64, len(f.sealFrontier)),
+		Now:          f.now,
 	}
 	for k, v := range f.accounts {
 		cp := *v
@@ -867,6 +892,13 @@ func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
 			copy(cp.Lines, v.Lines)
 		}
 		state.Dedup[k] = cp
+	}
+	for src, byCcy := range f.sealFrontier {
+		cp := make(map[string]int64, len(byCcy))
+		for ccy, cyc := range byCcy {
+			cp[ccy] = cyc
+		}
+		state.SealFrontier[src] = cp
 	}
 	return &fsmSnapshot{state: state}, nil
 }
@@ -901,6 +933,10 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	f.dedup = state.Dedup
 	if f.dedup == nil {
 		f.dedup = make(map[string]dedupEntry)
+	}
+	f.sealFrontier = state.SealFrontier
+	if f.sealFrontier == nil {
+		f.sealFrontier = make(map[string]map[string]int64)
 	}
 	f.now = state.Now
 	return nil

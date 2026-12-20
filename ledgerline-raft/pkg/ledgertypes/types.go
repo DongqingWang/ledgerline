@@ -93,6 +93,14 @@ type JournalLine struct {
 type JournalRequest struct {
 	DedupID string        `json:"dedup_id"`
 	Lines   []JournalLine `json:"lines"`
+	// SettlementCycle is the settlement period this journal belongs to (an
+	// ordered attribution key — day index, hour index, or scheme batch number).
+	// It rides on the journal_applied event so downstream clearing buckets the
+	// capture by the cycle it economically belongs to, not by arrival time.
+	SettlementCycle int64 `json:"settlement_cycle,omitempty"`
+	// Source names the upstream shard/acquiring cluster producing this journal,
+	// carried on the event so clearing's watermark can min over sources.
+	Source string `json:"source,omitempty"`
 }
 
 // ReverseRequest is the ReverseJournal command: an idempotent reversal
@@ -210,6 +218,29 @@ type SettlementActionRequest struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
+// SealCycleRequest declares that every journal for one settlement cycle, from a
+// given source and currency, has been durably recorded — so downstream clearing
+// may close that cycle into a settlement-of-record batch. The ledger records
+// this durably (monotonic per source+currency) and emits EventCycleSealed onto
+// the stream; it does NOT itself aggregate per-cycle journals. Verification of
+// the ExpectedCount/MembersDigest commitment happens later in reconciliation
+// against the counterparty's settlement file.
+//
+// SourceID names the shard/acquiring cluster making the assertion (the watermark
+// is min over contributing sources). Cycle is an ordered attribution key — a day
+// index, hour index, or scheme batch number — whatever granularity the source
+// can actually guarantee completeness at. Authority marks a final seal (gates
+// close) versus a provisional one (preview/available only).
+type SealCycleRequest struct {
+	DedupID       string `json:"dedup_id"`
+	SourceID      string `json:"source_id"`
+	Currency      string `json:"currency"`
+	Cycle         int64  `json:"cycle"`
+	Authority     bool   `json:"authority"`
+	ExpectedCount int64  `json:"expected_count,omitempty"`
+	MembersDigest string `json:"members_digest,omitempty"`
+}
+
 // Settlement is the wire view of a settlement entry.
 type Settlement struct {
 	SettlementID   string           `json:"settlement_id"`
@@ -315,6 +346,11 @@ const (
 	EventSettlementProcessing EventKind = "settlement_processing"
 	EventSettlementPosted     EventKind = "settlement_posted"
 	EventSettlementVoided     EventKind = "settlement_voided"
+
+	// EventCycleSealed is a control-plane event declaring that a settlement
+	// cycle is complete from a given source, driving downstream clearing to
+	// close that cycle. It carries no balance movement.
+	EventCycleSealed EventKind = "cycle_sealed"
 )
 
 // EventJournalLine is one leg of an applied journal as emitted on the event
@@ -405,4 +441,19 @@ type LedgerEvent struct {
 	// Settlements expired during this log entry's application, if any.
 	// Consumers must release these before applying the event body.
 	ExpiredSettlements []ExpiredSettlement `json:"expired_settlements,omitempty"`
+
+	// Source identifies the upstream shard/acquiring cluster that produced this
+	// event. On journal_applied it attributes the capture to a source so
+	// clearing's watermark can take the min over contributing sources; on
+	// cycle_sealed it names who is certifying completeness.
+	Source string `json:"source,omitempty"`
+
+	// Populated for EventCycleSealed. Cycle is the settlement period being
+	// declared complete; SealAuthority distinguishes a final settlement-of-record
+	// seal from a provisional preview seal. ExpectedCount/MembersDigest are an
+	// auditable commitment recon later checks against the scheme's file.
+	Cycle             int64  `json:"cycle,omitempty"`
+	SealAuthority     bool   `json:"seal_authority,omitempty"`
+	SealExpectedCount int64  `json:"seal_expected_count,omitempty"`
+	SealDigest        string `json:"seal_digest,omitempty"`
 }

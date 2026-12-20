@@ -334,3 +334,58 @@ func (f *FSM) expireSettlementsLocked(now time.Time) []ledgertypes.ExpiredSettle
 	}
 	return expired
 }
+
+// applySealCycleLocked records a settlement-cycle completeness assertion and
+// emits EventCycleSealed for downstream clearing. It is a control-plane entry:
+// no balance moves. Idempotent via DedupID (replay is a no-op duplicate) and
+// monotonic per (source, currency): an authoritative seal for a cycle at or
+// below the recorded frontier is rejected, so the clearing watermark can never
+// regress and reopen a closed batch. ExpectedCount/MembersDigest are stored on
+// the event for reconciliation to verify later against the counterparty file —
+// the ledger itself does not aggregate per-cycle journals.
+func (f *FSM) applySealCycleLocked(index uint64, cmd Command) (*ApplyResult, *ledgertypes.LedgerEvent) {
+	req := cmd.SealCycle
+	fp := fingerprint(cmd)
+	if res := f.checkDedupLocked(req.DedupID, fp); res != nil {
+		return res, nil
+	}
+	if req.DedupID == "" {
+		return invalidRequest("seal_cycle requires a dedup_id"), nil
+	}
+	if req.SourceID == "" {
+		return invalidRequest("seal_cycle requires source_id"), nil
+	}
+	if req.Currency == "" {
+		return invalidRequest("seal_cycle requires currency"), nil
+	}
+	if req.Cycle < 0 {
+		return invalidRequest("seal_cycle requires a non-negative cycle"), nil
+	}
+	if req.Authority {
+		if cur, ok := f.sealFrontier[req.SourceID]; ok {
+			if prev, ok2 := cur[req.Currency]; ok2 && req.Cycle <= prev {
+				return &ApplyResult{ErrCode: ledgertypes.ErrConflict,
+					ErrMsg: fmt.Sprintf("cycle %d already sealed (frontier %d) for source %q/%s", req.Cycle, prev, req.SourceID, req.Currency)}, nil
+			}
+		}
+		if f.sealFrontier[req.SourceID] == nil {
+			f.sealFrontier[req.SourceID] = make(map[string]int64)
+		}
+		f.sealFrontier[req.SourceID][req.Currency] = req.Cycle
+	}
+	f.dedup[req.DedupID] = dedupEntry{
+		Result:      ledgertypes.TransferResult{Status: ledgertypes.TransferStatusApplied},
+		Fingerprint: fp,
+	}
+	ev := &ledgertypes.LedgerEvent{
+		Kind:              ledgertypes.EventCycleSealed,
+		DedupID:           req.DedupID,
+		Currency:          req.Currency,
+		Cycle:             req.Cycle,
+		Source:            req.SourceID,
+		SealAuthority:     req.Authority,
+		SealExpectedCount: req.ExpectedCount,
+		SealDigest:        req.MembersDigest,
+	}
+	return &ApplyResult{}, ev
+}
